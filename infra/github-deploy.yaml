@@ -1,0 +1,104 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  finexus-github-deploy: lets GitHub Actions release Finexus. One role,
+  which only runs of this repository on main can assume. It may upload
+  releases to the site bucket, change the finexus-web stack's parameters
+  (which release each distribution serves) and invalidate the two Finexus
+  distributions. It can't create or delete anything else, and can't change
+  IAM, DNS or certificates: infra/site.yaml itself is deployed by hand
+  (scripts/deploy.sh infra). Deployed once, by hand (scripts/deploy.sh
+  roles). The account already has GitHub's OIDC provider.
+
+Parameters:
+  GitHubImmutableRepository:
+    Type: String
+    Default: prodbytes@288014477/Finexus@1483816773
+    Description: >
+      The repository in GitHub's immutable subject form,
+      owner@<owner id>/name@<repository id>, which its OIDC tokens carry
+      (gh api repos/prodbytes/Finexus/actions/oidc/customization/sub).
+  SiteStackName:
+    Type: String
+    Default: finexus-web
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: The nu01.com zone, which the site stack's HostedZoneId parameter names
+
+Resources:
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: finexus-github-deploy
+      Description: Assumed by GitHub Actions runs on main to stage and promote releases of https://finexus.nu01.com
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # Pushes to main and manual runs from main. Not pull
+                # requests, tags or other branches.
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubImmutableRepository}:ref:refs/heads/main
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Stack
+                Effect: Allow
+                Action:
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:GetTemplate
+                  - cloudformation:UpdateStack
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${SiteStackName}/*
+              # Read-only: CloudFormation checks the site stack's
+              # HostedZoneId parameter on every update, even an unchanged one.
+              - Sid: ZoneParameter
+                Effect: Allow
+                Action: route53:GetHostedZone
+                Resource: !Sub arn:${AWS::Partition}:route53:::hostedzone/${HostedZoneId}
+              - Sid: ListReleases
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${SiteStackName}-sitebucket-*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: Releases
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${SiteStackName}-sitebucket-*/releases/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceAccount: !Ref AWS::AccountId
+              - Sid: CloudFrontReads
+                Effect: Allow
+                Action:
+                  - cloudfront:Get*
+                  - cloudfront:List*
+                Resource: '*'
+              # Only Finexus's distributions, by the stack's project tag
+              # (the role can't tag, so it can't claim another one).
+              - Sid: Distributions
+                Effect: Allow
+                Action:
+                  - cloudfront:UpdateDistribution
+                  - cloudfront:CreateInvalidation
+                Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/project: finexus
+
+Outputs:
+  DeployRoleArn:
+    Description: Set as the repository variable AWS_DEPLOY_ROLE_ARN
+    Value: !GetAtt DeployRole.Arn

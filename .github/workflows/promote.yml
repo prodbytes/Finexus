@@ -1,0 +1,51 @@
+# Continuous delivery, second half: a manual run makes a release live at
+# https://finexus.nu01.com, through scripts/deploy.sh promote. With no
+# input it promotes the release on staging (the last one Deploy staged);
+# naming an older release rolls back. It ends by checking that the live
+# site serves it, and removes old releases from the bucket.
+#
+# Run it from main (the finexus-github-deploy role trusts nothing else):
+#   gh workflow run promote.yml
+#   gh workflow run promote.yml -f release=<release>
+name: Promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Release to make live (a folder of releases/ in the bucket). Empty promotes the one on staging.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+# One change to the finexus-web stack at a time, shared with Deploy.
+concurrency:
+  group: finexus-web
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: finexus-promote-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # The input reaches the script as an argument, which checks it.
+      - name: Promote ${{ inputs.release || 'the staging release' }}
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: bash scripts/deploy.sh promote ${RELEASE:+"$RELEASE"}
