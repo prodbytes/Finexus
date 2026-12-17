@@ -3,8 +3,8 @@ Description: >
   finexus-github-deploy: lets GitHub Actions release Finexus. One role,
   which only runs of this repository on main can assume. It may upload
   releases to the site bucket, change the finexus-web stack's parameters
-  (which release each distribution serves) and invalidate the two Finexus
-  distributions. It can't create or delete anything else, and can't change
+  (which release the distribution serves) and invalidate the Finexus
+  distribution. It can't create or delete anything else, and can't change
   IAM, DNS or certificates: infra/site.yaml itself is deployed by hand
   (scripts/deploy.sh infra). Deployed once, by hand (scripts/deploy.sh
   roles). The account already has GitHub's OIDC provider.
@@ -29,7 +29,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: finexus-github-deploy
-      Description: Assumed by GitHub Actions runs on main to stage and promote releases of https://finexus.nu01.com
+      Description: Assumed by GitHub Actions runs on main to release https://finexus.nu01.com
       MaxSessionDuration: 3600
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -86,7 +86,7 @@ Resources:
                   - cloudfront:Get*
                   - cloudfront:List*
                 Resource: '*'
-              # Only Finexus's distributions, by the stack's project tag
+              # Only Finexus's distribution, by the stack's project tag
               # (the role can't tag, so it can't claim another one).
               - Sid: Distributions
                 Effect: Allow

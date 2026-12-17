@@ -1,8 +1,11 @@
-# Continuous delivery, first half: every push to main is built, uploaded as
-# a release and shown by the CloudFront staging distribution, through
-# scripts/deploy.sh stage. It ends by checking that staging serves it.
-# See it at https://finexus.nu01.com with the request header
-# aws-cf-cd-staging: true. Visitors keep the live release until Promote runs.
+# Continuous delivery: every push to main is built, uploaded as a release
+# and made live at https://finexus.nu01.com, through scripts/deploy.sh
+# deploy. It ends by checking that the live site serves it.
+#
+# A manual run with the `release` input rolls back instead: it makes that
+# earlier release live again, without building (scripts/deploy.sh status
+# lists the releases kept).
+#   gh workflow run deploy.yml -f release=<release>
 #
 # AWS access is keyless: GitHub's OIDC token is exchanged for the
 # finexus-github-deploy role (infra/github-deploy.yaml), which trusts only
@@ -15,12 +18,17 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      release:
+        description: Roll back to this earlier release (a folder of releases/ in the bucket). Empty builds and deploys main.
+        required: false
+        type: string
 
 permissions:
   contents: read
   id-token: write
 
-# One change to the finexus-web stack at a time, shared with Promote.
+# One change to the finexus-web stack at a time.
 concurrency:
   group: finexus-web
   cancel-in-progress: false
@@ -29,7 +37,7 @@ env:
   AWS_REGION: us-east-1
 
 jobs:
-  stage:
+  deploy:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # No `environment:` here: it would change the OIDC subject, which the
@@ -42,8 +50,16 @@ jobs:
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-          role-session-name: finexus-stage-${{ github.run_id }}
+          role-session-name: finexus-deploy-${{ github.run_id }}
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Stage ${{ github.sha }}
-        run: bash scripts/deploy.sh stage
+      # The input reaches the script as an argument, which checks it.
+      - name: ${{ inputs.release && format('Roll back to {0}', inputs.release) || format('Deploy {0}', github.sha) }}
+        env:
+          ROLLBACK_TO: ${{ inputs.release }}
+        run: |
+          if [[ -n "$ROLLBACK_TO" ]]; then
+            bash scripts/deploy.sh rollback "$ROLLBACK_TO"
+          else
+            bash scripts/deploy.sh deploy
+          fi

@@ -1,13 +1,10 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >
   finexus-web: the site at https://finexus.nu01.com. An ACM certificate, a
-  private S3 bucket holding one folder per release, and two CloudFront
-  distributions in front of it: the primary, which serves LiveRelease, and
-  a staging distribution, which serves StagingRelease to requests for the
-  same domain that carry the header aws-cf-cd-staging: true (CloudFront
-  continuous deployment). Route 53 A/AAAA aliases in the nu01.com zone.
-  Deploy in us-east-1 (CloudFront certificates live there), with
-  scripts/deploy.sh.
+  private S3 bucket holding one folder per release, and a CloudFront
+  distribution in front of it, which serves the folder LiveRelease names.
+  Route 53 A/AAAA aliases in the nu01.com zone. Deploy in us-east-1
+  (CloudFront certificates live there), with scripts/deploy.sh.
 
 Parameters:
   DomainName:
@@ -21,27 +18,8 @@ Parameters:
     Default: none
     AllowedPattern: '[A-Za-z0-9._-]+'
     Description: >
-      The release the primary distribution serves: a folder of the bucket,
-      releases/<LiveRelease>/. Set by scripts/deploy.sh promote.
-  StagingRelease:
-    Type: String
-    Default: none
-    AllowedPattern: '[A-Za-z0-9._-]+'
-    Description: >
-      The release the staging distribution serves. Set by scripts/deploy.sh
-      stage.
-  ContinuousDeployment:
-    Type: String
-    AllowedValues: ['true', 'false']
-    Default: 'false'
-    Description: >
-      Attaches the continuous deployment policy to the primary
-      distribution. CloudFront refuses a policy on a distribution that is
-      being created, so the stack is created with false and then updated
-      to true (scripts/deploy.sh infra does both).
-
-Conditions:
-  AttachPolicy: !Equals [!Ref ContinuousDeployment, 'true']
+      The release the distribution serves: a folder of the bucket,
+      releases/<LiveRelease>/. Set by scripts/deploy.sh deploy.
 
 Resources:
   # Public ACM certificates are free. Validated by a CNAME that
@@ -97,7 +75,7 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          # Only the two distributions may read the bucket.
+          # Only the distribution may read the bucket.
           - Effect: Allow
             Principal:
               Service: cloudfront.amazonaws.com
@@ -105,9 +83,7 @@ Resources:
             Resource: !Sub ${SiteBucket.Arn}/releases/*
             Condition:
               StringEquals:
-                AWS:SourceArn:
-                  - !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
-                  - !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${StagingDistribution}
+                AWS:SourceArn: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
           # Lets unknown paths answer 404 rather than 403.
           - Effect: Allow
             Principal:
@@ -116,31 +92,21 @@ Resources:
             Resource: !GetAtt SiteBucket.Arn
             Condition:
               StringEquals:
-                AWS:SourceArn:
-                  - !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
-                  - !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${StagingDistribution}
+                AWS:SourceArn: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
 
-  # The two distributions differ only in their release (OriginPath), and in
-  # what only one of them can have: the primary its domain name and the
-  # policy, the staging one Staging: true. To change anything else, change
-  # StagingDistribution first, deploy, test it with the header, and then
-  # make the same change to Distribution.
-  #
   # Cost: PriceClass_100 (North America and Europe, the cheapest edges), no
-  # logs, no WAF, no function. HTTP/2 only: continuous deployment doesn't
-  # work on a distribution with HTTP/3.
+  # logs, no WAF, no function.
   Distribution:
     Type: AWS::CloudFront::Distribution
     Properties:
       DistributionConfig:
         Comment: !Sub Finexus (${DomainName})
         Enabled: true
-        HttpVersion: http2
+        HttpVersion: http2and3
         IPV6Enabled: true
         PriceClass: PriceClass_100
         Aliases:
           - !Ref DomainName
-        ContinuousDeploymentPolicyId: !If [AttachPolicy, !Ref ContinuousDeploymentPolicy, !Ref AWS::NoValue]
         ViewerCertificate:
           AcmCertificateArn: !Ref Certificate
           SslSupportMethod: sni-only
@@ -161,53 +127,6 @@ Resources:
           CachedMethods: [GET, HEAD]
           CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
           ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03 # Managed-SecurityHeadersPolicy
-
-  StagingDistribution:
-    Type: AWS::CloudFront::Distribution
-    Properties:
-      DistributionConfig:
-        Comment: !Sub Finexus staging (${DomainName})
-        Enabled: true
-        Staging: true
-        HttpVersion: http2
-        IPV6Enabled: true
-        PriceClass: PriceClass_100
-        ViewerCertificate:
-          AcmCertificateArn: !Ref Certificate
-          SslSupportMethod: sni-only
-          MinimumProtocolVersion: TLSv1.2_2021
-        DefaultRootObject: index.html
-        Origins:
-          - Id: site
-            DomainName: !GetAtt SiteBucket.RegionalDomainName
-            OriginPath: !Sub /releases/${StagingRelease}
-            OriginAccessControlId: !GetAtt SiteOriginAccessControl.Id
-            S3OriginConfig:
-              OriginAccessIdentity: ''
-        DefaultCacheBehavior:
-          TargetOriginId: site
-          ViewerProtocolPolicy: redirect-to-https
-          Compress: true
-          AllowedMethods: [GET, HEAD, OPTIONS]
-          CachedMethods: [GET, HEAD]
-          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
-          ResponseHeadersPolicyId: 67f7725c-6f97-4210-82d7-5512b31e9d03 # Managed-SecurityHeadersPolicy
-
-  # Requests for the primary's domain that carry this header are answered
-  # by the staging distribution; everyone else gets the primary. Always
-  # enabled: it costs nothing and sends no visitor to staging.
-  ContinuousDeploymentPolicy:
-    Type: AWS::CloudFront::ContinuousDeploymentPolicy
-    Properties:
-      ContinuousDeploymentPolicyConfig:
-        Enabled: true
-        StagingDistributionDnsNames:
-          - !GetAtt StagingDistribution.DomainName
-        TrafficConfig:
-          Type: SingleHeader
-          SingleHeaderConfig:
-            Header: aws-cf-cd-staging
-            Value: 'true'
 
   DnsRecordA:
     Type: AWS::Route53::RecordSet
@@ -240,12 +159,3 @@ Outputs:
     Value: !Ref Distribution
   DistributionDomainName:
     Value: !GetAtt Distribution.DomainName
-  StagingDistributionId:
-    Value: !Ref StagingDistribution
-  StagingDistributionDomainName:
-    Value: !GetAtt StagingDistribution.DomainName
-  ContinuousDeploymentPolicyId:
-    Value: !Ref ContinuousDeploymentPolicy
-  StagingHeader:
-    Description: Send this header to https://finexus.nu01.com to see the staging release
-    Value: 'aws-cf-cd-staging: true'

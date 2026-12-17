@@ -1,27 +1,24 @@
 #!/usr/bin/env bash
-# Releases Finexus to https://finexus.nu01.com with CloudFront continuous
-# deployment: a release is uploaded to its own folder of the site bucket,
-# shown first by the staging distribution (to requests that carry the
-# header aws-cf-cd-staging: true), and then promoted to the primary one.
+# Releases Finexus to https://finexus.nu01.com: a release is uploaded to
+# its own folder of the site bucket, and the CloudFront distribution is
+# then pointed at that folder. The switch is atomic, and the folders of
+# earlier releases stay for rolling back.
 #
-#   scripts/deploy.sh stage              build, upload and show on staging
-#   scripts/deploy.sh promote [release]  make a release live (default: the
-#                                        one on staging); an older release
-#                                        rolls back
-#   scripts/deploy.sh status             what is live and what is on staging
-#   scripts/deploy.sh infra              create or update the finexus-web
-#                                        stack (infra/site.yaml); admin only
-#   scripts/deploy.sh roles              create or update the GitHub deploy
-#                                        role and the repository variable;
-#                                        admin only
+#   scripts/deploy.sh deploy              build, upload and make live
+#   scripts/deploy.sh rollback <release>  make an earlier release live again
+#   scripts/deploy.sh status              what is live, and the releases kept
+#   scripts/deploy.sh infra               create or update the finexus-web
+#                                         stack (infra/site.yaml); admin only
+#   scripts/deploy.sh roles               create or update the GitHub deploy
+#                                         role and the repository variable;
+#                                         admin only
 #
-# stage and promote are what .github/workflows/ run; they change only the
-# stack's LiveRelease and StagingRelease parameters, never its template.
+# deploy and rollback are what .github/workflows/deploy.yml runs; they
+# change only the stack's LiveRelease parameter, never its template.
 # Settings, from the environment:
 #   AWS_REGION  default us-east-1 (CloudFront certificates live there)
-#   KEEP        how many of the newest releases promote leaves in the
-#               bucket, besides the live, previous and staging ones
-#               (default 5)
+#   KEEP        how many of the newest releases stay in the bucket, besides
+#               the live and the previous one (default 5)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -34,7 +31,6 @@ ROLES_STACK=finexus-github-deploy
 DOMAIN=finexus.nu01.com
 ZONE=nu01.com
 REPO=prodbytes/Finexus
-STAGING_HEADER='aws-cf-cd-staging: true'
 KEEP="${KEEP:-5}"
 
 stack_output() { # stack_output <output key> [stack]
@@ -42,32 +38,28 @@ stack_output() { # stack_output <output key> [stack]
     --query "Stacks[0].Outputs[?OutputKey=='$1'].OutputValue" --output text
 }
 
-stack_parameter() { # stack_parameter <parameter key>
+live_release() {
   aws cloudformation describe-stacks --stack-name "$STACK" \
-    --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue" --output text
+    --query "Stacks[0].Parameters[?ParameterKey=='LiveRelease'].ParameterValue" --output text
 }
 
-stack_exists() { # stack_exists <stack>
-  aws cloudformation describe-stacks --stack-name "$1" >/dev/null 2>&1
-}
-
-# Points a distribution at a release: one parameter changes, the template
+# Points the distribution at a release: one parameter changes, the template
 # and every other parameter stay as deployed.
-set_release() { # set_release <LiveRelease|StagingRelease> <release>
-  if [[ "$(stack_parameter "$1")" == "$2" ]]; then
-    echo "    $1 is already $2"
+set_live() { # set_live <release>
+  if [[ "$(live_release)" == "$1" ]]; then
+    echo "    $1 is already live"
     return 0
   fi
   local parameters=() key
   for key in $(aws cloudformation describe-stacks --stack-name "$STACK" \
     --query 'Stacks[0].Parameters[].ParameterKey' --output text); do
-    if [[ "$key" == "$1" ]]; then
-      parameters+=("ParameterKey=$key,ParameterValue=$2")
+    if [[ "$key" == LiveRelease ]]; then
+      parameters+=("ParameterKey=$key,ParameterValue=$1")
     else
       parameters+=("ParameterKey=$key,UsePreviousValue=true")
     fi
   done
-  echo "    setting $1=$2 (CloudFront takes a few minutes)"
+  echo "    setting LiveRelease=$1 (CloudFront takes a minute or two)"
   aws cloudformation update-stack --stack-name "$STACK" --use-previous-template \
     --parameters "${parameters[@]}" >/dev/null
   if ! aws cloudformation wait stack-update-complete --stack-name "$STACK"; then
@@ -88,34 +80,32 @@ invalidate() { # invalidate <distribution id>
   aws cloudfront wait invalidation-completed --distribution-id "$1" --id "$id"
 }
 
-# Retried: the edge takes a moment, and at peak hours CloudFront may answer
-# a staging request from the primary.
-check() { # check <release> [curl options]
-  local want="$1" got attempt
-  shift
+# Retried: the edge takes a moment.
+check() { # check <release>
+  local got attempt
   for attempt in $(seq 1 30); do
-    got="$(curl -fsS --max-time 20 "$@" "https://$DOMAIN/version.json" | jq -r .release 2>/dev/null || true)"
-    if [[ "$got" == "$want" ]]; then
+    got="$(curl -fsS --max-time 20 "https://$DOMAIN/version.json" | jq -r .release 2>/dev/null || true)"
+    if [[ "$got" == "$1" ]]; then
       return 0
     fi
-    echo "    /version.json says '${got:-nothing}', want $want (attempt $attempt/30); retrying in 20 s"
+    echo "    /version.json says '${got:-nothing}', want $1 (attempt $attempt/30); retrying in 20 s"
     sleep 20
   done
   return 1
 }
 
-release_exists() { # release_exists <bucket> <release>
-  aws s3api head-object --bucket "$1" --key "releases/$2/version.json" >/dev/null 2>&1
+releases() { # releases <bucket>: their names, oldest first
+  aws s3api list-objects-v2 --bucket "$1" --prefix releases/ --delimiter / \
+    --query 'CommonPrefixes[].Prefix' --output text | tr '\t' '\n' \
+    | sed -n 's|^releases/\([A-Za-z0-9._-]\{1,\}\)/$|\1|p' | sort
 }
 
-# Removes old releases, keeping the ones in use and the newest $KEEP (their
+# Removes old releases, keeping the ones named and the newest $KEEP (their
 # names start with the build time, so they sort by age).
 prune() { # prune <bucket> <release to keep>...
   local bucket="$1" all release kept newest
   shift
-  all="$(aws s3api list-objects-v2 --bucket "$bucket" --prefix releases/ --delimiter / \
-    --query 'CommonPrefixes[].Prefix' --output text | tr '\t' '\n' \
-    | sed -n 's|^releases/\([A-Za-z0-9._-]\{1,\}\)/$|\1|p' | sort)"
+  all="$(releases "$bucket")"
   newest="$(tail -n "$KEEP" <<<"$all")"
   for release in $all; do
     if grep -qxF -- "$release" <<<"$newest"; then
@@ -129,6 +119,20 @@ prune() { # prune <bucket> <release to keep>...
     echo "    removing old release $release"
     aws s3 rm --recursive --only-show-errors "s3://$bucket/releases/$release/"
   done
+}
+
+# Makes a release that is in the bucket live, and checks the site serves it.
+go_live() { # go_live <release>
+  local distribution
+  distribution="$(stack_output DistributionId)"
+  set_live "$1"
+  invalidate "$distribution"
+  echo "==> checking https://$DOMAIN/"
+  if ! check "$1"; then
+    echo "error: https://$DOMAIN/ didn't serve $1" >&2
+    exit 1
+  fi
+  echo "==> https://$DOMAIN/ serves $1"
 }
 
 zone_id() {
@@ -145,21 +149,12 @@ zone_id() {
 
 case "${1:-}" in
   infra)
-    zone="$(zone_id)"
-    deploy_site() { # deploy_site <ContinuousDeployment>
-      aws cloudformation deploy --stack-name "$STACK" --template-file infra/site.yaml \
-        --parameter-overrides "DomainName=$DOMAIN" "HostedZoneId=$zone" "ContinuousDeployment=$1" \
-        --tags project=finexus tenancy=GA \
-        --no-fail-on-empty-changeset
-    }
-    if ! stack_exists "$STACK"; then
-      echo "==> creating $STACK (certificate, bucket, distributions, records)"
-      deploy_site false
-    fi
-    echo "==> deploying $STACK with the continuous deployment policy attached"
-    deploy_site true
-    echo "==> $STACK: bucket $(stack_output SiteBucketName), primary $(stack_output DistributionId)," \
-      "staging $(stack_output StagingDistributionId)"
+    echo "==> deploying $STACK"
+    aws cloudformation deploy --stack-name "$STACK" --template-file infra/site.yaml \
+      --parameter-overrides "DomainName=$DOMAIN" "HostedZoneId=$(zone_id)" \
+      --tags project=finexus tenancy=GA \
+      --no-fail-on-empty-changeset
+    echo "==> $STACK: bucket $(stack_output SiteBucketName), distribution $(stack_output DistributionId)"
     ;;
 
   roles)
@@ -176,11 +171,11 @@ case "${1:-}" in
     echo "==> $REPO's AWS_DEPLOY_ROLE_ARN is $role"
     ;;
 
-  stage)
+  deploy)
     bash scripts/build.sh
     release="$(jq -r .release dist/site/version.json)"
     bucket="$(stack_output SiteBucketName)"
-    staging="$(stack_output StagingDistributionId)"
+    previous="$(live_release)"
     echo "==> uploading $release to s3://$bucket/releases/$release/"
     # The edge keeps everything until the next invalidation (so the bucket
     # is read once per file and edge); browsers revalidate pages on every
@@ -191,51 +186,36 @@ case "${1:-}" in
     aws s3 sync dist/site/ "s3://$bucket/releases/$release/" --only-show-errors \
       --exclude '*' --include '*.html' --include version.json \
       --cache-control 'public, max-age=0, s-maxage=31536000, must-revalidate'
-    echo "==> staging $release"
-    set_release StagingRelease "$release"
-    invalidate "$staging"
-    echo "==> checking https://$DOMAIN/ with the header $STAGING_HEADER"
-    if ! check "$release" -H "$STAGING_HEADER"; then
-      echo "error: staging didn't serve $release" >&2
-      exit 1
+    echo "==> releasing $release (live now: $previous)"
+    go_live "$release"
+    if [[ "$previous" != "$release" && "$previous" != none ]]; then
+      echo "    roll back with: scripts/deploy.sh rollback $previous"
     fi
-    echo "==> $release is on staging: curl -H '$STAGING_HEADER' https://$DOMAIN/"
-    echo "    promote it with: scripts/deploy.sh promote $release"
+    prune "$bucket" "$release" "$previous"
     ;;
 
-  promote)
+  rollback)
     bucket="$(stack_output SiteBucketName)"
-    distribution="$(stack_output DistributionId)"
-    previous="$(stack_parameter LiveRelease)"
-    release="${2:-$(stack_parameter StagingRelease)}"
-    if [[ ! "$release" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || ! release_exists "$bucket" "$release"; then
-      echo "error: no release '$release' in s3://$bucket/releases/ (stage one first)" >&2
+    release="${2:-}"
+    if [[ ! "$release" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+      || ! aws s3api head-object --bucket "$bucket" --key "releases/$release/version.json" >/dev/null 2>&1; then
+      echo "error: no release '$release' in s3://$bucket/releases/. The releases kept:" >&2
+      releases "$bucket" >&2
       exit 1
     fi
-    echo "==> promoting $release (live now: $previous)"
-    set_release LiveRelease "$release"
-    invalidate "$distribution"
-    echo "==> checking https://$DOMAIN/"
-    if ! check "$release"; then
-      echo "error: https://$DOMAIN/ didn't serve $release" >&2
-      exit 1
-    fi
-    echo "==> https://$DOMAIN/ serves $release"
-    if [[ "$previous" != "$release" && "$previous" != none ]]; then
-      echo "    roll back with: scripts/deploy.sh promote $previous"
-    fi
-    prune "$bucket" "$release" "$previous" "$(stack_parameter StagingRelease)"
+    echo "==> rolling back to $release (live now: $(live_release))"
+    go_live "$release"
     ;;
 
   status)
-    echo "live:    $(stack_parameter LiveRelease) (https://$DOMAIN/ serves" \
+    echo "live: $(live_release) (https://$DOMAIN/ serves" \
       "$(curl -fsS --max-time 20 "https://$DOMAIN/version.json" | jq -r .release 2>/dev/null || echo nothing))"
-    echo "staging: $(stack_parameter StagingRelease) (with the header, it serves" \
-      "$(curl -fsS --max-time 20 -H "$STAGING_HEADER" "https://$DOMAIN/version.json" | jq -r .release 2>/dev/null || echo nothing))"
+    echo "releases kept:"
+    releases "$(stack_output SiteBucketName)" | sed 's/^/  /'
     ;;
 
   *)
-    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac
